@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
+	<title>Frontier</title>
+	<link rel="stylesheet" href="/css/styles.css">
+</head>
+<body>
+	<input type="checkbox" id="nav-toggle" class="nav-toggle" aria-label="Toggle navigation">
+	<label for="nav-toggle" class="nav-overlay" aria-hidden="true"></label>
+
+	<div class="app">
+		<aside class="sidebar">
+			<div class="sidebar-header">
+				<button class="new-chat" hx-post="/api/new" hx-target="#messages" hx-swap="innerHTML">New chat</button>
+			</div>
+			<div class="sidebar-content">
+				<div class="model-selector">
+					<select id="model" name="model" class="select"
+					        hx-get="/api/models" hx-trigger="load" hx-swap="innerHTML">
+						<option>Loading...</option>
+					</select>
+				</div>
+				<nav class="nav">
+					<a href="#" class="nav-item">Chat history</a>
+					<a href="#" class="nav-item">Settings</a>
+				</nav>
+			</div>
+		</aside>
+
+		<main class="main-content">
+			<header class="topbar">
+				<label for="nav-toggle" class="nav-button" aria-label="Open menu">
+					<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+						<line x1="3" y1="6" x2="21" y2="6"></line>
+						<line x1="3" y1="12" x2="21" y2="12"></line>
+						<line x1="3" y1="18" x2="21" y2="18"></line>
+					</svg>
+				</label>
+				<span class="topbar-title">Frontier</span>
+			</header>
+
+			<div class="messages" id="messages">{{template "empty" .}}</div>
+
+			<form class="input-wrapper"
+			      hx-post="/api/chat"
+			      hx-include="#model"
+			      hx-target="#messages"
+			      hx-swap="beforeend"
+			      hx-on::after-request="event.detail.successful && this.reset()">
+				<textarea class="input" name="message" rows="1" placeholder="Send a message..."></textarea>
+				<button type="submit" class="send-button" aria-label="Send message or stop generating"
+				        hx-on:click="if (document.querySelector('.message.ai[sse-connect]')) { event.preventDefault(); htmx.ajax('POST', '/api/stop', {target: '#messages > .exchange:last-child', swap: 'delete'}) }">
+					<svg class="send-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+						<line x1="22" y1="2" x2="11" y2="13"></line>
+						<polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+					</svg>
+					<svg class="stop-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+						<rect x="6" y="6" width="12" height="12" rx="2"></rect>
+					</svg>
+				</button>
+			</form>
+		</main>
+	</div>
+
+	<script src="/js/htmx.min.js"></script>
+	<script src="/js/sse.js"></script>
+</body>
+</html>
