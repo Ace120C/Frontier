@@ -25,6 +25,9 @@ Most chat interfaces come with a heavy stack: JavaScript build tooling, containe
 - Ollama running locally (default `http://localhost:11434`)
 - At least one model installed: `ollama pull <model>`
 
+# Supported OS
+- Linux
+
 ## Build
 
 ```sh
