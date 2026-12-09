@@ -10,7 +10,7 @@ Most chat interfaces come with a heavy stack: JavaScript build tooling, containe
 
 ## Features
 
-- Lists the models installed in Ollama and the models exposed by llama.cpp, grouped by backend; nothing is hardcoded
+- Lists the models installed in Ollama and the models exposed by llama.cpp, grouped by backend
 - Streams replies token by token over Server-Sent Events
 - Shows reasoning in a collapsible "Thinking" panel for models that support it
 - Renders the final reply as GitHub-flavored Markdown
