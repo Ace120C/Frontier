@@ -24,7 +24,7 @@
 				</div>
 				<nav class="nav">
 					<a href="#" class="nav-item">Chat history</a>
-					<a href="#" class="nav-item">Settings</a>
+					<button type="button" class="nav-item" popovertarget="settings">Settings</button>
 				</nav>
 			</div>
 		</aside>
@@ -48,7 +48,15 @@
 			      hx-include="#model"
 			      hx-target="#messages"
 			      hx-swap="beforeend"
-			      hx-on::after-request="event.detail.successful && this.reset()">
+			      hx-on::after-request="event.detail.successful && (this.querySelector('.input').value = '')">
+				<input type="checkbox" id="web-search" name="search" class="search-toggle">
+				<label for="web-search" class="search-button" title="Search the web with 4get" aria-label="Search the web">
+					<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+						<circle cx="12" cy="12" r="9"></circle>
+						<path d="M3 12h18"></path>
+						<path d="M12 3a15 15 0 0 1 0 18 15 15 0 0 1 0-18z"></path>
+					</svg>
+				</label>
 				<textarea class="input" name="message" rows="1" placeholder="Send a message..."></textarea>
 				<button type="submit" class="send-button" aria-label="Send message or stop generating"
 				        hx-on:click="if (document.querySelector('.message.ai[sse-connect]')) { event.preventDefault(); htmx.ajax('POST', '/api/stop', {target: '#messages > .exchange:last-child', swap: 'delete'}) }">
@@ -62,6 +70,23 @@
 				</button>
 			</form>
 		</main>
+	</div>
+
+	<div id="settings" popover class="settings-panel">
+		<form hx-post="/api/settings" hx-target="#settings-status" hx-swap="innerHTML">
+			<div class="settings-header">
+				<h2>Settings</h2>
+				<button type="button" class="settings-close" popovertarget="settings" popovertargetaction="hide" aria-label="Close settings">×</button>
+			</div>
+			<label for="fourget">4get server</label>
+			<input id="fourget" name="fourget" class="settings-input" type="text" value="{{.Fourget}}"
+			       placeholder="http://localhost:9090" autocomplete="off" spellcheck="false">
+			<p class="settings-hint">Base URL of your own 4get instance. Saved to a local config file and used by the Web search button. Leave empty to disable web search.</p>
+			<div class="settings-actions">
+				<button type="submit" class="settings-save">Save</button>
+				<span id="settings-status" class="settings-status" role="status"></span>
+			</div>
+		</form>
 	</div>
 
 	<script src="/js/htmx.min.js"></script>

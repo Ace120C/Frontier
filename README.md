@@ -1,8 +1,8 @@
 # Frontier
 
-A minimal, private AI chat UI for locally installed [Ollama](https://ollama.com) models.
+A minimal, private AI chat UI for locally installed [Ollama](https://ollama.com) models and [llama.cpp](https://github.com/ggml-org/llama.cpp) servers.
 
-Go standard library + HTMX, with all assets embedded into the binary. No frontend build step, no database, no accounts — one process, one in-memory conversation, nothing written to disk.
+Go standard library + HTMX, with all assets embedded into the binary. No frontend build step, no database, no accounts — one process, one in-memory conversation, and a single small settings file.
 
 ## Why Frontier?
 
@@ -10,10 +10,11 @@ Most chat interfaces come with a heavy stack: JavaScript build tooling, containe
 
 ## Features
 
-- Lists the models actually installed in Ollama; nothing is hardcoded
+- Lists the models installed in Ollama and the models exposed by llama.cpp, grouped by backend; nothing is hardcoded
 - Streams replies token by token over Server-Sent Events
 - Shows reasoning in a collapsible "Thinking" panel for models that support it
 - Renders the final reply as GitHub-flavored Markdown
+- Optional web search through a [4get](https://4get.ca) instance, with sources listed under the reply
 - Stop button while generating (the send button turns into it)
 - New chat button; a page refresh also starts a fresh conversation
 - Mobile layout with an off-canvas sidebar
@@ -22,11 +23,9 @@ Most chat interfaces come with a heavy stack: JavaScript build tooling, containe
 ## Requirements
 
 - Go 1.22 or newer
-- Ollama running locally (default `http://localhost:11434`)
-- At least one model installed: `ollama pull <model>`
-
-# Supported OS
-- Linux
+- Ollama running locally (default `http://localhost:11434`) and/or a llama.cpp server (`llama-server`) with its OpenAI-compatible API (default `http://127.0.0.1:8080`)
+- At least one model installed in either backend
+- Optional: a [4get](https://4get.ca) instance for web search
 
 ## Build
 
@@ -48,17 +47,45 @@ There is no frontend build step. `index.html`, `css/`, and `js/` are embedded in
 
 ```sh
 ./frontier
-# open http://127.0.0.1:8080
+# open http://127.0.0.1:8081
 ```
+
+Frontier listens on 8081 by default so it does not collide with llama.cpp's default port, 8080. Use `ADDR` to change it.
+
+## Backends
+
+Frontier queries both backends when the page loads and merges their models into one picker, grouped by backend. Either or both can be running.
+
+- **Ollama** — models come from `/api/tags` on `OLLAMA_HOST`. Thinking is requested only for models that report the `thinking` capability.
+- **llama.cpp** — models come from `/v1/models` on `LLAMA_HOST`, and chat uses the OpenAI-compatible `/v1/chat/completions` endpoint. Models appear under the alias passed to `llama-server` (or their model id), and reasoning tokens are shown in the Thinking panel when the model emits them.
+
+```sh
+llama-server -m model.gguf --alias qwen4 --port 8080
+```
+
+## Web search
+
+The globe button in the chat bar toggles web search for new messages. When it is on, Frontier queries a [4get](https://4get.ca) instance and gives the results to the model as grounding context. The final reply lists the search results under a collapsible "Web results" panel. When the button is off, replies are generated normally.
+
+Frontier does not include a search provider. You must supply your own [4get](https://4get.ca) instance and point Frontier at it in **Settings** in the sidebar, or with `FOURGET_HOST`. The value may be a full URL (`http://localhost:9090`) or a bare `host:port`.
+
+Pressing **Save** writes the value to a JSON settings file (`{"fourget": "..."}`) and applies it immediately. The file is loaded on the next start and takes precedence over `FOURGET_HOST`, which is only the initial default when no settings file exists. Saving an empty field clears the setting and disables web search.
+
+Frontier calls the instance's `/api/v1/web?s=<query>` endpoint. If no server is configured, or the server is unreachable or returns no results, the message is answered without search context and the failure is shown in the reply.
 
 ## Configuration
 
 Environment variables:
 
-| Variable      | Default                   | Purpose                  |
-| ------------- | ------------------------- | ------------------------ |
-| `ADDR`        | `127.0.0.1:8080`          | Address to listen on     |
-| `OLLAMA_HOST` | `http://localhost:11434`  | Ollama API base URL      |
+| Variable          | Default                       | Purpose                     |
+| ----------------- | ----------------------------- | --------------------------- |
+| `ADDR`            | `127.0.0.1:8081`              | Address to listen on        |
+| `OLLAMA_HOST`     | `http://localhost:11434`      | Ollama API base URL         |
+| `LLAMA_HOST`      | `http://127.0.0.1:8080`       | llama.cpp server base URL   |
+| `FOURGET_HOST`    | not set                       | Initial 4get server URL     |
+| `FRONTIER_CONFIG` | user config dir               | Settings file path          |
+
+The default settings path is `$XDG_CONFIG_HOME/frontier/config.json` on Linux (`~/.config/frontier/config.json` when `XDG_CONFIG_HOME` is unset).
 
 Command-line flags:
 
@@ -69,23 +96,29 @@ Command-line flags:
 Examples:
 
 ```sh
-ADDR=0.0.0.0:8080 ./frontier
+ADDR=0.0.0.0:8081 ./frontier
 OLLAMA_HOST=http://192.168.1.10:11434 ./frontier
+LLAMA_HOST=http://192.168.1.10:8080 ./frontier
+FOURGET_HOST=http://192.168.1.10:9090 ./frontier
+FRONTIER_CONFIG=./config.json ./frontier
 ```
 
 `ADDR=0.0.0.0` exposes the app beyond localhost. There is no authentication, so prefer localhost or Tailscale mode.
 
 ## Usage
 
-- Pick a model from the sidebar.
+- Pick a model from the sidebar (models are grouped by backend).
 - Type a message and press the send button.
+- Toggle the globe button to search the web with the configured 4get server before replying.
 - While a reply streams, the send button becomes a stop button. Stopping removes the exchange and discards the partial answer; the abandoned question is not included in later requests.
 - "New chat" clears the conversation.
 - Refreshing the page also starts a fresh conversation.
 
 ## Privacy
 
-All conversation state lives in memory. There is no database, no session store, no cookies, and no message logging. The chat page is served with `Cache-Control: no-store`, and restarting the process forgets everything.
+All conversation state lives in memory. There is no database, no session store, no cookies, and no message logging. The chat page is served with `Cache-Control: no-store`, and restarting the process forgets the conversation.
+
+The only thing persisted to disk is the 4get server URL. It is written to the settings file only when you press **Save**, with user-only permissions (`0600`); the conversation itself is never written. When web search is enabled, the message text is sent as a query to that 4get instance; the model still runs on your machine.
 
 There is a single shared conversation: every open tab and every connected device sees the same chat, and refreshing one tab resets it for all of them. This is intentional for single-user use.
 
@@ -95,14 +128,14 @@ Expose the app on your tailnet only (no LAN exposure):
 
 ```sh
 ./frontier -tailscale
-# open http://<tailscale-ip>:8080 from any tailnet device
+# open http://<tailscale-ip>:8081 from any tailnet device
 ```
 
 For HTTPS with a stable MagicDNS name, keep the app on localhost and use Tailscale Serve:
 
 ```sh
 # one-time: enable MagicDNS + HTTPS in the Tailscale admin console
-tailscale serve --bg 8080
+tailscale serve --bg 8081
 # open https://<node>.<tailnet>.ts.net
 tailscale serve status
 tailscale serve reset
@@ -113,9 +146,11 @@ Do not use `tailscale funnel` — this app has no authentication.
 ## Project layout
 
 ```text
-main.go          Server, handlers, SSE streaming, Markdown rendering
+main.go          Server, handlers, backend streaming, web search, Markdown rendering
 index.html       Page shell and HTMX markup
 css/styles.css   Layout, mobile rules, Markdown and thinking styles
 js/htmx.min.js   Vendored HTMX 2.0.4
 js/sse.js        Vendored HTMX Server-Sent Events extension
 ```
+
+Settings are stored outside the binary at `$XDG_CONFIG_HOME/frontier/config.json`, or at `$FRONTIER_CONFIG` if set. The file is created on the first save and contains only the 4get URL.
