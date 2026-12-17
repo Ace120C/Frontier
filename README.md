@@ -10,9 +10,10 @@ Most chat interfaces come with a heavy stack: JavaScript build tooling, containe
 
 ## Features
 
-- Lists the models installed in Ollama and the models exposed by llama.cpp, grouped by backend
+- Lists the models installed in Ollama and the models exposed by llama.cpp, grouped by backend; nothing is hardcoded
 - Streams replies token by token over Server-Sent Events
 - Shows reasoning in a collapsible "Thinking" panel for models that support it
+- Reasoning-effort menu in the chat bar; the levels offered are the ones the model's chat template accepts
 - Renders the final reply as GitHub-flavored Markdown
 - Optional web search through a [4get](https://4get.ca) instance, with sources listed under the reply
 - Stop button while generating (the send button turns into it)
@@ -110,6 +111,7 @@ FRONTIER_CONFIG=./config.json ./frontier
 - Pick a model from the sidebar (models are grouped by backend).
 - Type a message and press the send button.
 - Toggle the globe button to search the web with the configured 4get server before replying.
+- Use the effort menu to set how hard the model reasons (e.g. Off, Low, High, XHigh for Qwen4). llama.cpp models send `reasoning_effort` to the server; Ollama models only offer Off, which turns thinking off.
 - While a reply streams, the send button becomes a stop button. Stopping removes the exchange and discards the partial answer; the abandoned question is not included in later requests.
 - "New chat" clears the conversation.
 - Refreshing the page also starts a fresh conversation.

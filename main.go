@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -73,6 +74,7 @@ type job struct {
 	model    string
 	messages []Message
 	search   bool
+	effort   string
 }
 
 var (
@@ -103,6 +105,7 @@ type config struct {
 // pageData fills the server-side values in index.html.
 type pageData struct {
 	Fourget string
+	Effort  template.HTML // effort <option>s for the default model
 }
 
 func main() {
@@ -140,6 +143,7 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", index)
 	mux.HandleFunc("GET /api/models", models)
+	mux.HandleFunc("GET /api/effort", efforts)
 	mux.HandleFunc("POST /api/chat", chat)
 	mux.HandleFunc("GET /api/stream", stream)
 	mux.HandleFunc("POST /api/stop", stop)
@@ -184,8 +188,47 @@ func index(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	if err := tmpl.ExecuteTemplate(w, "index.html", pageData{Fourget: getFourget()}); err != nil {
+
+	// Render the effort menu for the model the dropdown selects by default
+	// (the first listed model) so it is correct without a client-side
+	// request that could race the model list.
+	effort := effortOptions(defaultBackend())
+	data := pageData{Fourget: getFourget(), Effort: template.HTML(effort)}
+	if err := tmpl.ExecuteTemplate(w, "index.html", data); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
+}
+
+// defaultBackend returns the backend of the first model the dropdown will
+// select, or "" when no models are installed.
+func defaultBackend() string {
+	for _, g := range modelGroups() {
+		if len(g.names) > 0 {
+			return g.backend
+		}
+	}
+	return ""
+}
+
+// modelGroup is one backend's installed models.
+type modelGroup struct {
+	backend string
+	label   string
+	names   []string
+}
+
+// modelGroups lists the installed models from both backends. Both probes run
+// in parallel so a slow or dead backend does not stall the other.
+func modelGroups() []modelGroup {
+	var ollamaNames, llamaNames []string
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); ollamaNames = listOllama() }()
+	go func() { defer wg.Done(); llamaNames = listLlama() }()
+	wg.Wait()
+	return []modelGroup{
+		{"ollama", "Ollama", ollamaNames},
+		{"llama", "llama.cpp", llamaNames},
 	}
 }
 
@@ -195,14 +238,7 @@ func models(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 
-	groups := []struct {
-		backend string
-		label   string
-		names   []string
-	}{
-		{"ollama", "Ollama", listOllama()},
-		{"llama", "llama.cpp", listLlama()},
-	}
+	groups := modelGroups()
 
 	total := 0
 	for _, g := range groups {
@@ -289,6 +325,103 @@ func listLlama() []string {
 	return names
 }
 
+var (
+	effortTuple = regexp.MustCompile(`reasoning_effort not in\s*\(([^)]*)\)`)
+	quotedWord  = regexp.MustCompile(`'[^']*'`)
+
+	effortMu    sync.Mutex
+	llamaEffort []string // cached levels, non-nil once fetched
+)
+
+// efforts returns the <option> fragments of the reasoning-effort menu for the
+// selected model. llama.cpp models advertise the effort levels their chat
+// template accepts; Ollama has no effort levels and only offers the off
+// switch for thinking.
+func efforts(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+
+	backend, _, _ := strings.Cut(r.URL.Query().Get("model"), ":")
+	fmt.Fprint(w, effortOptions(backend))
+}
+
+// effortOptions builds the <option> fragments for one backend.
+func effortOptions(backend string) string {
+	levels := []string{"off"}
+	if backend == "llama" {
+		levels = llamaEffortLevels()
+	}
+
+	var b strings.Builder
+	b.WriteString(`<option value="">Default</option>`)
+	for _, e := range levels {
+		if e == "" {
+			continue
+		}
+		label := strings.ToUpper(e[:1]) + e[1:]
+		if e == "xhigh" {
+			label = "XHigh"
+		}
+		fmt.Fprintf(&b, `<option value="%s">%s</option>`, html.EscapeString(e), html.EscapeString(label))
+	}
+	return b.String()
+}
+
+// llamaEffortLevels parses the effort levels accepted by the chat template of
+// the running llama.cpp server, e.g. ('xhigh', 'high', 'low', 'off'). A failed
+// probe is not cached, so a backend that was still starting up is retried on
+// the next request instead of pinning an empty menu.
+func llamaEffortLevels() []string {
+	effortMu.Lock()
+	defer effortMu.Unlock()
+	if llamaEffort != nil {
+		return llamaEffort
+	}
+
+	levels := make([]string, 0, 4)
+	ok := false
+	if resp, err := probe.Get(llama + "/props"); err == nil {
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			var props struct {
+				ChatTemplate string `json:"chat_template"`
+			}
+			if json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&props) == nil {
+				ok = true
+				if m := effortTuple.FindStringSubmatch(props.ChatTemplate); m != nil {
+					for _, q := range quotedWord.FindAllString(m[1], -1) {
+						levels = append(levels, strings.Trim(q, "'\""))
+					}
+				}
+			}
+		}
+	}
+	if !ok {
+		return []string{"off"}
+	}
+	// Order the menu from off upwards; unknown levels sort last.
+	slices.SortStableFunc(levels, func(a, b string) int { return effortRank(a) - effortRank(b) })
+	llamaEffort = levels
+	return llamaEffort
+}
+
+// effortRank orders effort levels for display.
+func effortRank(e string) int {
+	switch e {
+	case "off":
+		return 0
+	case "low":
+		return 1
+	case "medium":
+		return 2
+	case "high":
+		return 3
+	case "xhigh":
+		return 4
+	}
+	return 5
+}
+
 // chat appends the user message, stashes the pending job, and returns the
 // user bubble plus an empty AI bubble that opens the SSE stream.
 func chat(w http.ResponseWriter, r *http.Request) {
@@ -316,6 +449,7 @@ func chat(w http.ResponseWriter, r *http.Request) {
 		model:    model,
 		messages: append([]Message(nil), history...),
 		search:   r.FormValue("search") != "",
+		effort:   r.FormValue("effort"),
 	}
 	mu.Unlock()
 
@@ -333,7 +467,8 @@ func stream(w http.ResponseWriter, r *http.Request) {
 	pending = nil
 	think := false
 	if p != nil && p.backend == "ollama" {
-		think = canThink[p.model]
+		// Ollama has no effort levels; effort only maps to its thinking switch.
+		think = canThink[p.model] && p.effort != "off"
 	}
 	mu.Unlock()
 	if p == nil {
@@ -396,6 +531,9 @@ func stream(w http.ResponseWriter, r *http.Request) {
 	endpoint := ollama + "/api/chat"
 	if p.backend == "llama" {
 		endpoint = llama + "/v1/chat/completions"
+		if p.effort != "" {
+			payload["reasoning_effort"] = p.effort
+		}
 	} else if think {
 		payload["think"] = true
 	}

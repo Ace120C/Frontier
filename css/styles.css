@@ -403,6 +403,7 @@ button.nav-item {
 
 .input {
 	flex: 1;
+	min-width: 0;
 	background: #40414f;
 	border: 1px solid rgba(255, 255, 255, 0.1);
 	border-radius: 12px;
@@ -489,6 +490,41 @@ button.nav-item {
 .search-toggle:focus-visible + .search-button {
 	outline: 2px solid #10a37f;
 	outline-offset: 2px;
+}
+
+/* Reasoning effort menu */
+.effort-select {
+	height: 44px;
+	max-width: 96px;
+	background: #40414f;
+	border: 1px solid rgba(255, 255, 255, 0.1);
+	border-radius: 8px;
+	color: #8e8ea0;
+	font-size: 13px;
+	font-family: inherit;
+	padding: 0 6px;
+	cursor: pointer;
+	flex-shrink: 0;
+	outline: none;
+	/* Normalize the native select so it matches the other chat-bar controls
+	   on desktop and mobile (Firefox and Chrome render it differently). */
+	appearance: none;
+	-webkit-appearance: none;
+	-moz-appearance: none;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.effort-select:hover,
+.effort-select:focus-visible {
+	color: #ececf1;
+	border-color: rgba(255, 255, 255, 0.25);
+}
+
+.effort-select option {
+	background: #40414f;
+	color: #ececf1;
 }
 
 /* The send button turns into a stop button while a reply streams. */
@@ -687,6 +723,14 @@ button.nav-item {
 	.input-wrapper {
 		padding: 12px;
 		padding-bottom: calc(12px + env(safe-area-inset-bottom));
+		gap: 6px;
+	}
+
+	/* Keep the effort menu compact so the textarea keeps room on phones. */
+	.effort-select {
+		max-width: 74px;
+		font-size: 12px;
+		padding: 0 4px;
 	}
 
 	.empty {

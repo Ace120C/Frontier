@@ -18,7 +18,8 @@
 			<div class="sidebar-content">
 				<div class="model-selector">
 					<select id="model" name="model" class="select"
-					        hx-get="/api/models" hx-trigger="load" hx-swap="innerHTML">
+					        hx-get="/api/models" hx-trigger="load" hx-swap="innerHTML"
+					        hx-on::after-request="htmx.trigger(this, 'change')">
 						<option>Loading...</option>
 					</select>
 				</div>
@@ -45,7 +46,7 @@
 
 			<form class="input-wrapper"
 			      hx-post="/api/chat"
-			      hx-include="#model"
+			      hx-include="#model, #effort"
 			      hx-target="#messages"
 			      hx-swap="beforeend"
 			      hx-on::after-request="event.detail.successful && (this.querySelector('.input').value = '')">
@@ -58,6 +59,10 @@
 					</svg>
 				</label>
 				<textarea class="input" name="message" rows="1" placeholder="Send a message..."></textarea>
+				<select id="effort" name="effort" class="effort-select" title="Reasoning effort"
+				        aria-label="Reasoning effort"
+				        hx-get="/api/effort" hx-trigger="change from:model"
+				        hx-include="#model" hx-swap="innerHTML">{{.Effort}}</select>
 				<button type="submit" class="send-button" aria-label="Send message or stop generating"
 				        hx-on:click="if (document.querySelector('.message.ai[sse-connect]')) { event.preventDefault(); htmx.ajax('POST', '/api/stop', {target: '#messages > .exchange:last-child', swap: 'delete'}) }">
 					<svg class="send-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
