@@ -277,6 +277,18 @@ button.nav-item {
 	overflow-wrap: anywhere;
 }
 
+/* Badge marking a source whose page was read in full */
+.badge {
+	display: inline-block;
+	margin-left: 8px;
+	padding: 1px 7px;
+	border: 1px solid #10a37f;
+	border-radius: 10px;
+	color: #10a37f;
+	font-size: 11px;
+	vertical-align: middle;
+}
+
 /* Rendered Markdown */
 .md > :first-child {
 	margin-top: 0;

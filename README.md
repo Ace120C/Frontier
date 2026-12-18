@@ -15,7 +15,7 @@ Most chat interfaces come with a heavy stack: JavaScript build tooling, containe
 - Shows reasoning in a collapsible "Thinking" panel for models that support it
 - Reasoning-effort menu in the chat bar; the levels offered are the ones the model's chat template accepts
 - Renders the final reply as GitHub-flavored Markdown
-- Optional web search through a [4get](https://4get.ca) instance, with sources listed under the reply
+- Optional web research through a [4get](https://4get.ca) instance: Frontier searches, reads the most relevant pages itself, and answers decisively with citations
 - Stop button while generating (the send button turns into it)
 - New chat button; a page refresh also starts a fresh conversation
 - Mobile layout with an off-canvas sidebar
@@ -66,13 +66,22 @@ llama-server -m model.gguf --alias qwen4 --port 8080
 
 ## Web search
 
-The globe button in the chat bar toggles web search for new messages. When it is on, Frontier queries a [4get](https://4get.ca) instance and gives the results to the model as grounding context. The final reply lists the search results under a collapsible "Web results" panel. When the button is off, replies are generated normally.
+The globe button in the chat bar toggles web research for new messages. When it is on, Frontier researches the question before answering:
+
+1. It queries a [4get](https://4get.ca) instance (`/api/v1/web`) and takes its instant answer when there is one.
+2. It re-ranks the results by how well they match the question and picks the three most relevant pages (at most two per site).
+3. It fetches those pages in parallel, extracts their text, and keeps the passages most relevant to the question.
+4. The model receives the passages as grounding context and must give one decisive answer, citing the sources as numbered Markdown links. Pages it could not fetch fall back to the search engine's snippet; if every fetch fails, the answer degrades gracefully to snippet-only grounding.
+
+Live progress ("Reading en.wikipedia.org…") is shown above the reply while the research runs. The final reply lists the sources under a collapsible "Web results" panel, with a **read** badge on pages Frontier actually read. When the button is off, replies are generated normally.
+
+Completed research is cached in memory for 15 minutes (at most 20 questions), so asking the same question again answers instantly without touching the search instance or refetching pages. The cache lives only in memory, like the conversation itself.
 
 Frontier does not include a search provider. You must supply your own [4get](https://4get.ca) instance and point Frontier at it in **Settings** in the sidebar, or with `FOURGET_HOST`. The value may be a full URL (`http://localhost:9090`) or a bare `host:port`.
 
 Pressing **Save** writes the value to a JSON settings file (`{"fourget": "..."}`) and applies it immediately. The file is loaded on the next start and takes precedence over `FOURGET_HOST`, which is only the initial default when no settings file exists. Saving an empty field clears the setting and disables web search.
 
-Frontier calls the instance's `/api/v1/web?s=<query>` endpoint. If no server is configured, or the server is unreachable or returns no results, the message is answered without search context and the failure is shown in the reply.
+Frontier calls the instance's `/api/v1/web?s=<query>` endpoint, then fetches the chosen pages directly from their own servers. Page requests use a browser-like user agent, allow only `http(s)`, refuse loopback, private, and link-local addresses, and cap each response at 1 MB. If no server is configured, or the server is unreachable or returns no results, the message is answered without search context and the failure is shown in the reply.
 
 ## Configuration
 
@@ -120,7 +129,7 @@ FRONTIER_CONFIG=./config.json ./frontier
 
 All conversation state lives in memory. There is no database, no session store, no cookies, and no message logging. The chat page is served with `Cache-Control: no-store`, and restarting the process forgets the conversation.
 
-The only thing persisted to disk is the 4get server URL. It is written to the settings file only when you press **Save**, with user-only permissions (`0600`); the conversation itself is never written. When web search is enabled, the message text is sent as a query to that 4get instance; the model still runs on your machine.
+The only thing persisted to disk is the 4get server URL. It is written to the settings file only when you press **Save**, with user-only permissions (`0600`); the conversation itself is never written. When web research is enabled, the message text is sent as a query to that 4get instance and the top result pages are fetched directly from their own servers; research results are cached in memory only. The model still runs on your machine.
 
 There is a single shared conversation: every open tab and every connected device sees the same chat, and refreshing one tab resets it for all of them. This is intentional for single-user use.
 

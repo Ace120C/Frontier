@@ -488,9 +488,10 @@ func stream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// When search is enabled, fetch 4get results first and give them to the
-	// model as a system message. The results are not stored in history, so a
-	// later turn searches only for its own question.
+	// When search is enabled, research the question first: search 4get, read
+	// the most relevant pages, and give them to the model as a system message.
+	// The results are not stored in history, so a later turn researches only
+	// its own question.
 	messages := p.messages
 	var sources []Source
 	if p.search {
@@ -504,16 +505,17 @@ func stream(w http.ResponseWriter, r *http.Request) {
 			send(w, fl, "status", "No 4get server configured. Set one in Settings.")
 		case query == "":
 		default:
-			send(w, fl, "status", "Searching the web…")
+			var res researchResult
 			var err error
-			sources, err = searchWeb(r.Context(), base, query)
+			res, err = research(r.Context(), base, query, func(msg string) { send(w, fl, "status", msg) })
 			switch {
 			case err != nil:
 				send(w, fl, "status", "Web search failed: "+err.Error())
-			case len(sources) == 0:
+			case len(res.sources) == 0:
 				send(w, fl, "status", "No web results found.")
 			default:
-				messages = append([]Message{{Role: "system", Content: searchPrompt(query, sources)}}, p.messages...)
+				sources = res.sources
+				messages = append([]Message{{Role: "system", Content: searchPrompt(query, res.instant, res.sources)}}, p.messages...)
 			}
 		}
 	}
@@ -726,32 +728,68 @@ func renderFinal(reasoning, answer string, sources []Source) string {
 	return b.String()
 }
 
-// Source is one 4get web result.
+// Source is one 4get web result. Content holds the query-focused excerpt
+// extracted from the page itself, and Read reports whether the page was
+// actually fetched (Content then beats Snippet).
 type Source struct {
 	Title   string
 	URL     string
 	Snippet string
+	Content string
+	Read    bool
 }
 
-// searchWeb asks a 4get server for web results.
-func searchWeb(ctx context.Context, base, query string) ([]Source, error) {
+// researchResult is one completed web research: the search engine's instant
+// answer (possibly empty) plus the sources, some of them read.
+type researchResult struct {
+	instant string
+	sources []Source
+}
+
+// Research tuning. The AI reads the three most relevant pages per question;
+// excerpts are budgeted so the prompt stays small and generation stays fast.
+const (
+	searchResults = 10 // results taken from 4get
+	searchPages   = 3  // pages the AI actually reads
+	fetchTimeout  = 10 * time.Second
+	maxFetchBytes = 1 << 20 // HTML read cap per page
+	pageTextCap   = 6000    // excerpt runes kept per page
+	totalTextCap  = 12000   // excerpt runes kept across pages
+	researchTTL   = 15 * time.Minute
+	researchMax   = 20 // cached research entries
+)
+
+// researchCache memoizes completed research per query so a repeated question
+// answers instantly. Memory-only: nothing is persisted, like the chat itself.
+var (
+	researchMu    sync.Mutex
+	researchCache = map[string]researchEntry{}
+)
+
+type researchEntry struct {
+	res researchResult
+	at  time.Time
+}
+
+// searchWeb asks a 4get server for web results plus any instant answer.
+func searchWeb(ctx context.Context, base, query string) (researchResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
 	endpoint := strings.TrimRight(base, "/") + "/api/v1/web?s=" + url.QueryEscape(query)
 	req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
 	if err != nil {
-		return nil, err
+		return researchResult{}, err
 	}
 	req.Header.Set("User-Agent", "Frontier/1.0")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return researchResult{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("4get returned %s", resp.Status)
+		return researchResult{}, fmt.Errorf("4get returned %s", resp.Status)
 	}
 
 	var data struct {
@@ -760,14 +798,20 @@ func searchWeb(ctx context.Context, base, query string) ([]Source, error) {
 			URL         string `json:"url"`
 			Description string `json:"description"`
 		} `json:"web"`
+		Answer []fourgetAnswer `json:"answer"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&data); err != nil {
-		return nil, fmt.Errorf("invalid 4get response: %w", err)
+		return researchResult{}, fmt.Errorf("invalid 4get response: %w", err)
 	}
 
-	sources := make([]Source, 0, len(data.Web))
+	var res researchResult
+	if len(data.Answer) > 0 {
+		res.instant = trimText(instantAnswer(data.Answer[0]), 600)
+	}
+
+	sources := make([]Source, 0, searchResults)
 	for _, r := range data.Web {
-		if len(sources) == 6 {
+		if len(sources) == searchResults {
 			break
 		}
 		if r.URL == "" {
@@ -779,19 +823,458 @@ func searchWeb(ctx context.Context, base, query string) ([]Source, error) {
 			Snippet: trimText(r.Description, 320),
 		})
 	}
-	return sources, nil
+	res.sources = sources
+	return res, nil
 }
 
-// searchPrompt turns 4get results into a system message. The model is told to
-// ground its answer in the results and cite the links it uses.
-func searchPrompt(query string, sources []Source) string {
+// fourgetAnswer is one instant answer from a 4get search.
+type fourgetAnswer struct {
+	Title       string        `json:"title"`
+	Description []fourgetNode `json:"description"`
+}
+
+// fourgetNode is one description node of an instant answer.
+type fourgetNode struct {
+	Type  string `json:"type"`
+	Value string `json:"value"`
+}
+
+// instantAnswer flattens one 4get instant answer into plain text.
+func instantAnswer(a fourgetAnswer) string {
 	var b strings.Builder
-	b.WriteString("You have access to live web search results. Answer the user's question using the results below. Cite the sources you rely on as Markdown links. If the results do not contain the answer, say so instead of guessing.\n")
-	fmt.Fprintf(&b, "\nWeb search results for %q:\n", query)
+	b.WriteString(strings.TrimSpace(a.Title))
+	for _, n := range a.Description {
+		switch n.Type {
+		case "image", "audio":
+			continue
+		}
+		if n.Value != "" {
+			b.WriteString(" ")
+			b.WriteString(n.Value)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// stopwords are query words too weak to identify a topic.
+var stopwords = map[string]bool{
+	"a": true, "about": true, "an": true, "and": true, "are": true, "as": true,
+	"at": true, "be": true, "does": true, "do": true, "for": true, "from": true,
+	"how": true, "i": true, "in": true, "is": true, "it": true, "just": true,
+	"no": true, "not": true, "of": true, "on": true, "or": true, "should": true,
+	"that": true, "the": true, "this": true, "to": true, "was": true, "were": true,
+	"what": true, "which": true, "will": true, "with": true, "would": true,
+	"you": true, "your": true,
+}
+
+// queryTerms splits a question into the lowercase words that identify its topic.
+func queryTerms(q string) []string {
+	terms := make([]string, 0, 8)
+	for _, f := range strings.Fields(strings.ToLower(q)) {
+		f = strings.Trim(f, ".,!?;:\"'()[]{}")
+		if len(f) >= 3 && !stopwords[f] {
+			terms = append(terms, f)
+		}
+	}
+	return terms
+}
+
+// scoreResult counts how much a result is about the query: title hits count
+// triple, URL hits double, snippet hits count once.
+func scoreResult(terms []string, s Source) int {
+	title := strings.ToLower(s.Title)
+	url := strings.ToLower(s.URL)
+	snippet := strings.ToLower(s.Snippet)
+	score := 0
+	for _, t := range terms {
+		score += 3*strings.Count(title, t) + 2*strings.Count(url, t) + strings.Count(snippet, t)
+	}
+	return score
+}
+
+// domainOf returns the registrable-looking host of a URL, www stripped.
+func domainOf(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return strings.ToLower(rawURL)
+	}
+	host := strings.ToLower(u.Hostname())
+	return strings.TrimPrefix(host, "www.")
+}
+
+// pickTop re-ranks results by topic relevance and keeps the searchPages most
+// relevant ones, skipping a third result from the same domain so the pages
+// cover more than one site's viewpoint.
+func pickTop(query string, results []Source) []Source {
+	terms := queryTerms(query)
+
+	order := make([]int, len(results))
+	for i := range order {
+		order[i] = i
+	}
+	scores := make([]int, len(results))
+	for i, s := range results {
+		scores[i] = scoreResult(terms, s)
+	}
+	slices.SortStableFunc(order, func(a, b int) int { return scores[b] - scores[a] })
+
+	perDomain := map[string]int{}
+	picked := make([]Source, 0, searchPages)
+	for _, i := range order {
+		if len(picked) == searchPages {
+			break
+		}
+		d := domainOf(results[i].URL)
+		if perDomain[d] >= 2 {
+			continue
+		}
+		perDomain[d]++
+		picked = append(picked, results[i])
+	}
+	return picked
+}
+
+// lookupResearch returns cached research for a query key if it is fresh.
+func lookupResearch(key string) (researchResult, bool) {
+	researchMu.Lock()
+	defer researchMu.Unlock()
+	e, ok := researchCache[key]
+	if !ok || time.Since(e.at) > researchTTL {
+		return researchResult{}, false
+	}
+	return e.res, true
+}
+
+// storeResearch memoizes research for a query, evicting the oldest entry when
+// the cache is full. Entries live only in memory, like the chat itself.
+func storeResearch(key string, res researchResult) {
+	researchMu.Lock()
+	defer researchMu.Unlock()
+	if len(researchCache) >= researchMax {
+		var oldest string
+		var at time.Time
+		for k, e := range researchCache {
+			if oldest == "" || e.at.Before(at) {
+				oldest, at = k, e.at
+			}
+		}
+		delete(researchCache, oldest)
+	}
+	researchCache[key] = researchEntry{res: res, at: time.Now()}
+}
+
+// research does one web lookup: search 4get, pick the most relevant pages,
+// read them, and return the sources for the model. Repeated questions are
+// served from the in-memory cache, so they answer instantly. status reports
+// progress to the user while the work runs.
+func research(ctx context.Context, base, query string, status func(string)) (researchResult, error) {
+	key := strings.ToLower(strings.Join(strings.Fields(query), " "))
+	if res, ok := lookupResearch(key); ok {
+		return res, nil
+	}
+
+	status("Searching the web…")
+	res, err := searchWeb(ctx, base, query)
+	if err != nil {
+		return researchResult{}, err
+	}
+	if len(res.sources) == 0 {
+		return researchResult{}, nil
+	}
+
+	top := pickTop(query, res.sources)
+	readPages(ctx, query, top, status)
+
+	read := 0
+	for _, s := range top {
+		if s.Read {
+			read++
+		}
+	}
+	if read == 0 {
+		// Every fetch failed: degrade to the search engine's snippets.
+		res.sources = res.sources[:min(len(res.sources), 6)]
+	} else {
+		res.sources = top
+	}
+	storeResearch(key, res)
+	return res, nil
+}
+
+// readPages fetches and reads each source in parallel. A page that cannot be
+// read keeps its snippet, so the model still sees something for it. status is
+// only called from the calling goroutine, so the SSE stream stays ordered.
+func readPages(ctx context.Context, query string, sources []Source, status func(string)) {
+	terms := queryTerms(query)
+	status(fmt.Sprintf("Reading %d pages…", len(sources)))
+
+	ch := make(chan string, len(sources))
+	var wg sync.WaitGroup
+	for i := range sources {
+		wg.Add(1)
+		go func(s *Source) {
+			defer wg.Done()
+			host := domainOf(s.URL)
+			ch <- "Reading " + host + "…"
+			text, ok := fetchPage(ctx, s.URL, terms)
+			if ok {
+				s.Content = text
+				s.Read = true
+				ch <- fmt.Sprintf("Read %s (%s chars)", host, charCount(len([]rune(text))))
+				return
+			}
+			ch <- "Could not read " + host + " — using the search snippet"
+		}(&sources[i])
+	}
+	go func() { wg.Wait(); close(ch) }()
+	for msg := range ch {
+		status(msg)
+	}
+}
+
+// charCount formats a character count compactly, e.g. 4200 → "4.2k".
+func charCount(n int) string {
+	if n < 1000 {
+		return fmt.Sprintf("%d", n)
+	}
+	return fmt.Sprintf("%.1fk", float64(n)/1000)
+}
+
+// Page fetching. The AI reads real pages, so requests look like a browser and
+// only public addresses are contacted — the search can never be aimed at the
+// local network or the model servers.
+const pageUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+
+var (
+	rePageDrop  = compileDrops()
+	reComment   = regexp.MustCompile(`(?s)<!--.*?-->`)
+	rePageBr    = regexp.MustCompile(`(?i)<br\s*/?>|</(?:p|div|li|h[1-6]|tr|blockquote|pre|section|article|main|table|ul|ol)>`)
+	rePageTag   = regexp.MustCompile(`</?[a-zA-Z][^>]*>`)
+	rePageSpace = regexp.MustCompile(`[ \t\r\f\v]+`)
+)
+
+// compileDrops builds one pattern per non-content element. Go's regexp has no
+// backreferences, so a single pattern cannot match both an opening and its
+// matching closing tag.
+func compileDrops() []*regexp.Regexp {
+	var res []*regexp.Regexp
+	for _, tag := range []string{"script", "style", "noscript", "svg", "iframe", "form", "nav", "aside"} {
+		res = append(res, regexp.MustCompile(`(?is)<`+tag+`\b[^>]*>.*?</`+tag+`>`))
+	}
+	return res
+}
+
+// safeURL reports whether rawURL points at a public http(s) host. Loopback,
+// private, and link-local addresses are refused.
+func safeURL(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	host := u.Hostname()
+	if ip := net.ParseIP(host); ip != nil {
+		return !ip.IsLoopback() && !ip.IsPrivate() && !ip.IsLinkLocalUnicast()
+	}
+	addrs, err := net.LookupHost(host)
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		ip := net.ParseIP(a)
+		if ip == nil || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
+			return false
+		}
+	}
+	return true
+}
+
+// fetchPage downloads one page and extracts its query-focused text. It
+// returns ok=false when the page cannot be read; the SERP snippet is used
+// instead. Redirects are followed only to public hosts.
+func fetchPage(ctx context.Context, rawURL string, terms []string) (string, bool) {
+	if !safeURL(rawURL) {
+		return "", false
+	}
+	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", false
+	}
+	req.Header.Set("User-Agent", pageUserAgent)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+
+	c := &http.Client{
+		Timeout: fetchTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects")
+			}
+			if !safeURL(req.URL.String()) {
+				return fmt.Errorf("redirect to a non-public host")
+			}
+			return nil
+		},
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		return "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", false
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "" &&
+		!strings.HasPrefix(ct, "text/html") &&
+		!strings.HasPrefix(ct, "application/xhtml") &&
+		!strings.HasPrefix(ct, "text/plain") {
+		return "", false
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFetchBytes))
+	if err != nil {
+		return "", false
+	}
+	text := excerpt(extractText(body), terms, pageTextCap)
+	if len([]rune(text)) < 200 {
+		return "", false // too thin to be worth reading
+	}
+	return text, true
+}
+
+// extractText pulls readable text out of an HTML document: script and style
+// content is dropped, block-level tags become line breaks, and the primary
+// content container (<main> or <article>) is preferred when present. Plain
+// text passes through with entities resolved.
+func extractText(doc []byte) string {
+	s := string(doc)
+
+	// Prefer the primary content container when the page has one.
+	low := strings.ToLower(s)
+	for _, tag := range []string{"main", "article"} {
+		start := strings.Index(low, "<"+tag)
+		if start < 0 {
+			continue
+		}
+		if end := strings.Index(low[start:], "</"+tag+">"); end > 0 {
+			s = s[start : start+end]
+			break
+		}
+	}
+
+	s = reComment.ReplaceAllString(s, " ")
+	for _, re := range rePageDrop {
+		s = re.ReplaceAllString(s, " ")
+	}
+	s = rePageBr.ReplaceAllString(s, "\n")
+	s = rePageTag.ReplaceAllString(s, " ")
+	s = html.UnescapeString(s)
+	s = rePageSpace.ReplaceAllString(s, " ")
+
+	var b strings.Builder
+	for _, line := range strings.Split(s, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			b.WriteString(line)
+			b.WriteByte('\n')
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// excerpt keeps the parts of text that are most about the query. It splits the
+// text into overlapping windows, scores each by query-term density, keeps the
+// best non-overlapping windows in document order, and caps the result at n
+// runes. Short texts pass through unchanged.
+func excerpt(text string, terms []string, n int) string {
+	runes := []rune(text)
+	if len(runes) <= n {
+		return text
+	}
+
+	const window, step, keep = 1000, 500, 4
+	type span struct{ start, end, score int }
+
+	var wins []span
+	for start := 0; start < len(runes); start += step {
+		end := min(start+window, len(runes))
+		chunk := strings.ToLower(string(runes[start:end]))
+		score := 0
+		for _, t := range terms {
+			score += strings.Count(chunk, t)
+		}
+		wins = append(wins, span{start, end, score})
+		if end == len(runes) {
+			break
+		}
+	}
+
+	// Greedily keep the highest-scoring windows that do not overlap.
+	slices.SortStableFunc(wins, func(a, b span) int { return b.score - a.score })
+	kept := make([]span, 0, keep)
+	for _, w := range wins {
+		if len(kept) == keep {
+			break
+		}
+		overlaps := false
+		for _, k := range kept {
+			if w.start < k.end && k.start < w.end {
+				overlaps = true
+				break
+			}
+		}
+		if !overlaps {
+			kept = append(kept, w)
+		}
+	}
+	slices.SortFunc(kept, func(a, b span) int { return a.start - b.start })
+
+	var b strings.Builder
+	for _, w := range kept {
+		b.WriteString(string(runes[w.start:w.end]))
+		b.WriteString("\n\n")
+	}
+	out := strings.TrimSpace(b.String())
+	if r := []rune(out); len(r) > n {
+		out = string(r[:n]) + "…"
+	}
+	return out
+}
+
+// searchPrompt turns the research into a system message. The model must give
+// one decisive answer grounded in the sources and cite them as [n] links.
+func searchPrompt(query string, instant string, sources []Source) string {
+	read := 0
+	for _, s := range sources {
+		if s.Read {
+			read++
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString("You are answering with live web research behind you. Read the sources below and give ONE decisive answer to the user's question — commit to it; do not hedge or list alternatives. ")
+	b.WriteString("Cite the sources you rely on as Markdown links using their [n] numbers, for example [1](https://example.com). ")
+	if read > 0 {
+		b.WriteString("Sources marked (read) were fetched in full: trust their content over your prior knowledge. ")
+	}
+	b.WriteString("If sources disagree, pick the answer the best sources support and say briefly why. Admit uncertainty only where the sources are genuinely silent.\n")
+	if instant != "" {
+		fmt.Fprintf(&b, "\nThe search engine's instant answer (verify it, do not trust it blindly): %s\n", instant)
+	}
+	fmt.Fprintf(&b, "\nWeb research for %q:\n", query)
 	for i, s := range sources {
-		fmt.Fprintf(&b, "\n[%d] %s\n%s\n", i+1, s.Title, s.URL)
-		if s.Snippet != "" {
-			b.WriteString(s.Snippet)
+		fmt.Fprintf(&b, "\n[%d] %s\n%s", i+1, s.Title, s.URL)
+		if s.Read {
+			b.WriteString(" (read)\n")
+		} else {
+			b.WriteString("\n")
+		}
+		text := s.Content
+		if text == "" {
+			text = s.Snippet
+		}
+		if text != "" {
+			b.WriteString(text)
 			b.WriteString("\n")
 		}
 	}
@@ -817,6 +1300,9 @@ func renderSources(sources []Source) string {
 			fmt.Fprintf(&b, `<span class="source-url">%s</span>`, html.EscapeString(s.URL))
 		} else {
 			b.WriteString(html.EscapeString(title))
+		}
+		if s.Read {
+			b.WriteString(`<span class="badge">read</span>`)
 		}
 		b.WriteString("</li>")
 	}
