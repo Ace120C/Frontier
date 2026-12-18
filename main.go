@@ -84,7 +84,12 @@ var (
 	client = &http.Client{Timeout: 10 * time.Minute}
 	probe  = &http.Client{Timeout: 4 * time.Second}
 	tmpl   = template.Must(template.New("").Parse(fragments))
-	md     = goldmark.New(goldmark.WithExtensions(extension.GFM))
+
+	// md renders replies as GFM. It is deliberately built without
+	// html.WithUnsafe(): raw HTML from the model is escaped, and goldmark
+	// refuses javascript:/vbscript:/file: link targets. renderMarkdown
+	// re-checks the output as a second line of defence.
+	md = goldmark.New(goldmark.WithExtensions(extension.GFM))
 
 	mu       sync.Mutex
 	history  []Message
@@ -621,52 +626,52 @@ func readOllama(body io.Reader, answer, reasoning *strings.Builder, w http.Respo
 }
 
 // readLlama relays a llama.cpp OpenAI-compatible SSE chat stream, returning
-// true when it sees the [DONE] sentinel.
+// true when it sees the [DONE] sentinel. It reads whole lines with bufio.Reader
+// instead of bufio.Scanner so a single unusually large data: line (a big token
+// payload) cannot hit a fixed token limit and abort the stream.
 func readLlama(body io.Reader, answer, reasoning *strings.Builder, w http.ResponseWriter, fl http.Flusher) bool {
-	sc := bufio.NewScanner(body)
-	sc.Buffer(make([]byte, 64*1024), 1024*1024)
-	for sc.Scan() {
-		data, ok := strings.CutPrefix(strings.TrimSpace(sc.Text()), "data:")
-		if !ok {
-			continue
-		}
-		data = strings.TrimSpace(data)
-		if data == "[DONE]" {
-			return true
-		}
+	br := bufio.NewReader(body)
+	for {
+		line, err := br.ReadString('\n')
+		if data, ok := strings.CutPrefix(strings.TrimSpace(line), "data:"); ok {
+			data = strings.TrimSpace(data)
+			if data == "[DONE]" {
+				return true
+			}
 
-		var c struct {
-			Choices []struct {
-				Delta struct {
-					Content   string `json:"content"`
-					Reasoning string `json:"reasoning_content"`
-				} `json:"delta"`
-			} `json:"choices"`
-			Error *struct {
-				Message string `json:"message"`
-			} `json:"error"`
+			var c struct {
+				Choices []struct {
+					Delta struct {
+						Content   string `json:"content"`
+						Reasoning string `json:"reasoning_content"`
+					} `json:"delta"`
+				} `json:"choices"`
+				Error *struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if json.Unmarshal([]byte(data), &c) == nil {
+				if c.Error != nil {
+					send(w, fl, "token", "\n\n⚠ "+c.Error.Message)
+					return false
+				}
+				if len(c.Choices) > 0 {
+					d := c.Choices[0].Delta
+					if d.Reasoning != "" {
+						reasoning.WriteString(d.Reasoning)
+						send(w, fl, "thinking", d.Reasoning)
+					}
+					if d.Content != "" {
+						answer.WriteString(d.Content)
+						send(w, fl, "token", d.Content)
+					}
+				}
+			}
 		}
-		if err := json.Unmarshal([]byte(data), &c); err != nil {
-			continue
-		}
-		if c.Error != nil {
-			send(w, fl, "token", "\n\n⚠ "+c.Error.Message)
+		if err != nil {
 			return false
 		}
-		if len(c.Choices) == 0 {
-			continue
-		}
-		d := c.Choices[0].Delta
-		if d.Reasoning != "" {
-			reasoning.WriteString(d.Reasoning)
-			send(w, fl, "thinking", d.Reasoning)
-		}
-		if d.Content != "" {
-			answer.WriteString(d.Content)
-			send(w, fl, "token", d.Content)
-		}
 	}
-	return false
 }
 
 func newChat(w http.ResponseWriter, r *http.Request) {
@@ -713,19 +718,40 @@ func renderFinal(reasoning, answer string, sources []Source) string {
 		b.WriteString(html.EscapeString(reasoning))
 		b.WriteString(`</div></details>`)
 	}
-	var out bytes.Buffer
-	if err := md.Convert([]byte(answer), &out); err != nil {
-		out.Reset()
-		out.WriteString("<p>")
-		out.WriteString(html.EscapeString(answer))
-		out.WriteString("</p>")
-	}
 	b.WriteString(`<div class="md">`)
-	b.Write(out.Bytes())
+	b.WriteString(renderMarkdown(answer))
 	b.WriteString(`</div>`)
 	b.WriteString(renderSources(sources))
 	b.WriteString(`</div></div>`)
 	return b.String()
+}
+
+// renderMarkdown converts a reply to HTML for <div class="md">. goldmark runs
+// without html.WithUnsafe(), so raw HTML is escaped and dangerous URL schemes
+// are dropped; the output scan keeps that invariant even if the renderer
+// configuration changes. Any failure falls back to escaped plain text.
+func renderMarkdown(src string) string {
+	var out bytes.Buffer
+	if err := md.Convert([]byte(src), &out); err != nil || unsafeHTML(out.String()) {
+		return "<pre>" + html.EscapeString(src) + "</pre>"
+	}
+	return out.String()
+}
+
+// reEventHandler matches an inline event handler attribute inside a real tag.
+var reEventHandler = regexp.MustCompile(`<[a-z][^>]*\son[a-z]+\s*=`)
+
+// unsafeHTML reports whether rendered Markdown contains active content that
+// must never reach the page: a script element, an inline event handler, or a
+// javascript: link or image source.
+func unsafeHTML(s string) bool {
+	l := strings.ToLower(s)
+	return strings.Contains(l, "<script") ||
+		strings.Contains(l, `href="javascript:`) ||
+		strings.Contains(l, `href='javascript:`) ||
+		strings.Contains(l, `src="javascript:`) ||
+		strings.Contains(l, `src='javascript:`) ||
+		reEventHandler.MatchString(l)
 }
 
 // Source is one 4get web result. Content holds the query-focused excerpt
@@ -1042,7 +1068,9 @@ func charCount(n int) string {
 
 // Page fetching. The AI reads real pages, so requests look like a browser and
 // only public addresses are contacted — the search can never be aimed at the
-// local network or the model servers.
+// local network, the model servers, or a Tailscale peer. The address check
+// lives in the dialer, on the IP actually connected to, so a DNS answer cannot
+// change between validation and use.
 const pageUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 
 var (
@@ -1051,6 +1079,23 @@ var (
 	rePageBr    = regexp.MustCompile(`(?i)<br\s*/?>|</(?:p|div|li|h[1-6]|tr|blockquote|pre|section|article|main|table|ul|ol)>`)
 	rePageTag   = regexp.MustCompile(`</?[a-zA-Z][^>]*>`)
 	rePageSpace = regexp.MustCompile(`[ \t\r\f\v]+`)
+
+	// fetchClient is shared by every page read. Its transport has no proxy
+	// (so the validated IP is the far end), validates at dial time, and
+	// re-checks each redirect hop.
+	fetchClient = &http.Client{
+		Timeout:   fetchTimeout,
+		Transport: &http.Transport{DialContext: safeDialContext},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects")
+			}
+			if !safeURL(req.URL.String()) {
+				return fmt.Errorf("redirect to a non-public host")
+			}
+			return nil
+		},
+	}
 )
 
 // compileDrops builds one pattern per non-content element. Go's regexp has no
@@ -1064,28 +1109,97 @@ func compileDrops() []*regexp.Regexp {
 	return res
 }
 
-// safeURL reports whether rawURL points at a public http(s) host. Loopback,
-// private, and link-local addresses are refused.
+// safeURL reports whether rawURL is an http(s) URL whose host resolves only to
+// public addresses. It is a cheap early check; safeDialContext enforces the
+// same rule at connect time, where it cannot be raced by a second DNS answer.
 func safeURL(rawURL string) bool {
 	u, err := url.Parse(rawURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return false
 	}
 	host := u.Hostname()
 	if ip := net.ParseIP(host); ip != nil {
-		return !ip.IsLoopback() && !ip.IsPrivate() && !ip.IsLinkLocalUnicast()
+		return publicIP(ip)
 	}
 	addrs, err := net.LookupHost(host)
-	if err != nil {
+	if err != nil || len(addrs) == 0 {
 		return false
 	}
 	for _, a := range addrs {
 		ip := net.ParseIP(a)
-		if ip == nil || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
+		if ip == nil || !publicIP(ip) {
 			return false
 		}
 	}
 	return true
+}
+
+// publicIP reports whether ip is a globally routable unicast address. It
+// unmaps IPv4-mapped IPv6 addresses first, then refuses every non-public
+// range: loopback, RFC 1918 / RFC 4193 private, link-local unicast and
+// multicast, unspecified, multicast, and CGNAT (100.64.0.0/10, which includes
+// Tailscale). IETF-reserved, benchmarking, and reserved ranges are refused too.
+func publicIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	// Normalize IPv4-mapped IPv6 (::ffff:a.b.c.d) to plain IPv4 so the range
+	// checks below see the real address.
+	ip4 := ip.To4()
+	if ip4 != nil {
+		ip = ip4
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	if ip4 != nil {
+		switch {
+		case ip4[0] == 0: // 0.0.0.0/8 "this network"
+			return false
+		case ip4[0] == 100 && ip4[1]&0xc0 == 0x40: // 100.64.0.0/10 CGNAT
+			return false
+		case ip4[0] == 192 && ip4[1] == 0 && ip4[2] == 0: // 192.0.0.0/24 IETF
+			return false
+		case ip4[0] == 198 && ip4[1]&0xfe == 18: // 198.18.0.0/15 benchmarking
+			return false
+		case ip4[0] >= 240: // 240.0.0.0/4 reserved
+			return false
+		}
+	}
+	return true
+}
+
+// safeDialContext resolves the target and refuses to dial unless every
+// resolved address is public. It then dials the validated IP literal, not the
+// hostname, so DNS cannot be re-resolved between the check and the connect.
+func safeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no addresses for %s", host)
+	}
+	for _, ip := range ips {
+		if !publicIP(ip.IP) {
+			return nil, fmt.Errorf("refusing non-public address %s for %s", ip.IP, host)
+		}
+	}
+	var d net.Dialer
+	var lastErr error
+	for _, ip := range ips {
+		conn, err := d.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
 }
 
 // fetchPage downloads one page and extracts its query-focused text. It
@@ -1105,19 +1219,7 @@ func fetchPage(ctx context.Context, rawURL string, terms []string) (string, bool
 	req.Header.Set("User-Agent", pageUserAgent)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 
-	c := &http.Client{
-		Timeout: fetchTimeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return fmt.Errorf("too many redirects")
-			}
-			if !safeURL(req.URL.String()) {
-				return fmt.Errorf("redirect to a non-public host")
-			}
-			return nil
-		},
-	}
-	resp, err := c.Do(req)
+	resp, err := fetchClient.Do(req)
 	if err != nil {
 		return "", false
 	}
@@ -1143,6 +1245,26 @@ func fetchPage(ctx context.Context, rawURL string, terms []string) (string, bool
 	return text, true
 }
 
+// openTag finds the first opening tag for name, requiring a name boundary so
+// that <main> does not match <maintenance> or <article> a custom element.
+func openTag(low, name string) int {
+	needle := "<" + name
+	for off := 0; ; {
+		i := strings.Index(low[off:], needle)
+		if i < 0 {
+			return -1
+		}
+		i += off
+		if k := i + len(needle); k < len(low) {
+			switch low[k] {
+			case '>', '/', ' ', '\t', '\r', '\n':
+				return i
+			}
+		}
+		off = i + len(needle)
+	}
+}
+
 // extractText pulls readable text out of an HTML document: script and style
 // content is dropped, block-level tags become line breaks, and the primary
 // content container (<main> or <article>) is preferred when present. Plain
@@ -1150,15 +1272,17 @@ func fetchPage(ctx context.Context, rawURL string, terms []string) (string, bool
 func extractText(doc []byte) string {
 	s := string(doc)
 
-	// Prefer the primary content container when the page has one.
+	// Prefer the primary content container when the page has one. The closing
+	// tag is taken from the end: <article> may legally nest inside <article>,
+	// so the first close would cut the content short.
 	low := strings.ToLower(s)
 	for _, tag := range []string{"main", "article"} {
-		start := strings.Index(low, "<"+tag)
+		start := openTag(low, tag)
 		if start < 0 {
 			continue
 		}
-		if end := strings.Index(low[start:], "</"+tag+">"); end > 0 {
-			s = s[start : start+end]
+		if end := strings.LastIndex(low, "</"+tag+">"); end > start {
+			s = s[start:end]
 			break
 		}
 	}
@@ -1402,6 +1526,11 @@ func saveConfig(path string, c config) error {
 		return err
 	}
 	if err := f.Close(); err != nil {
+		return err
+	}
+	// CreateTemp uses 0600, but chmod explicitly so the final file is user-only
+	// regardless of umask or platform defaults.
+	if err := os.Chmod(tmp, 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)
