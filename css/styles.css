@@ -109,6 +109,19 @@ button.nav-item {
 	cursor: pointer;
 }
 
+/* Download conversation stays inactive until there is something to export:
+   the sidebar link is greyed out and inert while the chat has no messages,
+   and becomes clickable as soon as the first exchange appears. */
+.nav-item.export {
+	opacity: .45;
+	pointer-events: none;
+}
+
+.app:has(.exchange) .nav-item.export {
+	opacity: 1;
+	pointer-events: auto;
+}
+
 /* Main */
 .main-content {
 	flex: 1;

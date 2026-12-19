@@ -133,6 +133,16 @@ The only thing persisted to disk is the 4get server URL. It is written to the se
 
 There is a single shared conversation: every open tab and every connected device sees the same chat, and refreshing one tab resets it for all of them. This is intentional for single-user use.
 
+## Network safety
+
+Frontier has no accounts, so it relies on the browser's same-origin rules plus a few server-side checks:
+
+- API calls from another site or another local port are refused. The server checks the `Host` header against the bind address, `localhost`, the machine hostname, and Tailscale MagicDNS names (`*.ts.net`, for `tailscale serve`), and rejects cross-origin `Origin` / `Sec-Fetch-Site` requests. This blocks CSRF and DNS-rebinding pages. A wildcard bind (`ADDR=0.0.0.0:8081`) skips the `Host` check.
+- Responses set `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, a `frame-ancestors 'none'` CSP, and `Referrer-Policy: no-referrer`.
+- Replies are rendered as GFM without raw HTML, and the HTML is rejected for scripts, event handlers, and dangerous URL schemes before it reaches the page.
+- Page fetches for web research only connect to public addresses (checked at dial time) and are capped in time and size.
+- The configured 4get server URL is called by the server itself. It is not restricted to public addresses so a LAN or tailnet instance works — only point it at an instance you trust.
+
 ## Tailscale
 
 Expose the app on your tailnet only (no LAN exposure):

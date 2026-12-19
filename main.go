@@ -153,16 +153,106 @@ func main() {
 	mux.HandleFunc("GET /api/stream", stream)
 	mux.HandleFunc("POST /api/stop", stop)
 	mux.HandleFunc("POST /api/new", newChat)
+	mux.HandleFunc("GET /api/export", export)
 	mux.HandleFunc("POST /api/settings", settings)
 	mux.Handle("GET /css/", http.FileServerFS(files))
 	mux.Handle("GET /js/", http.FileServerFS(files))
 
+	handler := guard(mux, allowedHosts(addr))
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 	if tailnet {
 		log.Printf("listening on http://%s (tailnet)", addr)
 	} else {
 		log.Printf("listening on http://%s", addr)
 	}
-	log.Fatal(http.ListenAndServe(addr, mux))
+	log.Fatal(srv.ListenAndServe())
+}
+
+// allowedHosts builds the Host allowlist that defeats DNS rebinding: the bind
+// address itself, localhost for loopback binds, the machine hostname, and
+// Tailscale MagicDNS names (tailscale serve keeps the MagicDNS Host header
+// when proxying to localhost). A wildcard bind exposes every interface on
+// purpose, so it returns nil and skips the check.
+func allowedHosts(addr string) map[string]bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil
+	}
+	host = strings.ToLower(strings.Trim(host, "[]"))
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		return nil
+	}
+	allowed := map[string]bool{host: true}
+	if host == "localhost" {
+		allowed["127.0.0.1"], allowed["::1"] = true, true
+	} else if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		allowed["localhost"], allowed["127.0.0.1"], allowed["::1"] = true, true, true
+	}
+	if h, err := os.Hostname(); err == nil && h != "" {
+		h = strings.ToLower(h)
+		allowed[h] = true
+		if short, _, ok := strings.Cut(h, "."); ok {
+			allowed[short] = true
+		}
+	}
+	return allowed
+}
+
+// guard is the browser-facing trust boundary. The app has no accounts, so it
+// relies on the Host allowlist against DNS rebinding and on the browser's
+// Origin / Sec-Fetch-Site headers against cross-origin calls (CSRF). API
+// calls from another site or another local port are refused; plain page
+// navigation stays allowed so external links still open the UI. Non-browser
+// clients such as curl send neither header and keep working.
+func guard(next http.Handler, hosts map[string]bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hosts != nil {
+			h := hostOnly(r.Host)
+			if !hosts[h] && !strings.HasSuffix(h, ".ts.net") {
+				http.Error(w, "forbidden host", http.StatusForbidden)
+				return
+			}
+		}
+		// Sec-Fetch-Site is sent by browsers on every request. Anything other
+		// than same-origin/none on the API (including cross-site or same-site
+		// from another port) is a cross-origin call.
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			switch r.Header.Get("Sec-Fetch-Site") {
+			case "", "same-origin", "none":
+			default:
+				http.Error(w, "forbidden origin", http.StatusForbidden)
+				return
+			}
+		}
+		// State-changing requests that carry an Origin must be same-origin.
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if origin := r.Header.Get("Origin"); origin != "" {
+				u, err := url.Parse(origin)
+				if err != nil || !strings.EqualFold(u.Host, r.Host) {
+					http.Error(w, "forbidden origin", http.StatusForbidden)
+					return
+				}
+			}
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// hostOnly strips the port and IPv6 brackets from a Host header value.
+func hostOnly(host string) string {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return strings.ToLower(strings.Trim(host, "[]"))
 }
 
 // tailscaleHost returns the node's Tailscale IPv4 if present.
@@ -684,6 +774,35 @@ func newChat(w http.ResponseWriter, r *http.Request) {
 	tmpl.ExecuteTemplate(w, "empty", nil)
 }
 
+// export serves the current conversation as a Markdown download. The chat
+// lives only in memory and a refresh clears it, so this is the one way to
+// keep a conversation for later reference.
+func export(w http.ResponseWriter, r *http.Request) {
+	mu.Lock()
+	messages := slices.Clone(history)
+	mu.Unlock()
+
+	now := time.Now()
+	var b strings.Builder
+	b.WriteString("# Frontier conversation\n\n")
+	b.WriteString("Exported " + now.Format("2006-01-02 15:04") + "\n")
+	if len(messages) == 0 {
+		b.WriteString("\n_The conversation is empty._\n")
+	}
+	for _, m := range messages {
+		who := "AI"
+		if m.Role == "user" {
+			who = "You"
+		}
+		b.WriteString("\n## " + who + "\n\n" + strings.TrimSpace(m.Content) + "\n")
+	}
+
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="frontier-`+now.Format("2006-01-02-150405")+`.md"`)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Write([]byte(b.String()))
+}
+
 // stop exists only to give the Stop button a request whose response deletes
 // the exchange. Removing the SSE source closes the EventSource, which cancels
 // the stream request and with it the model generation.
@@ -697,7 +816,11 @@ func send(w http.ResponseWriter, fl http.Flusher, event, data string) {
 }
 
 // sendHTML writes one SSE event with raw HTML data (used for final renders).
+// CR and CRLF are normalized to LF and every line is prefixed with "data: " so
+// model or page content can never inject its own SSE fields.
 func sendHTML(w http.ResponseWriter, fl http.Flusher, event, data string) {
+	data = strings.ReplaceAll(data, "\r\n", "\n")
+	data = strings.ReplaceAll(data, "\r", "\n")
 	fmt.Fprintf(w, "event: %s\n", event)
 	for _, line := range strings.Split(data, "\n") {
 		fmt.Fprintf(w, "data: %s\n", line)
@@ -743,15 +866,23 @@ var reEventHandler = regexp.MustCompile(`<[a-z][^>]*\son[a-z]+\s*=`)
 
 // unsafeHTML reports whether rendered Markdown contains active content that
 // must never reach the page: a script element, an inline event handler, or a
-// javascript: link or image source.
+// javascript:/vbscript: link or image source, or a data: link. ("data:image"
+// in an image source is left to goldmark, which only allows image types.)
 func unsafeHTML(s string) bool {
 	l := strings.ToLower(s)
-	return strings.Contains(l, "<script") ||
-		strings.Contains(l, `href="javascript:`) ||
-		strings.Contains(l, `href='javascript:`) ||
-		strings.Contains(l, `src="javascript:`) ||
-		strings.Contains(l, `src='javascript:`) ||
-		reEventHandler.MatchString(l)
+	for _, bad := range []string{
+		"<script",
+		`href="javascript:`, `href='javascript:`,
+		`src="javascript:`, `src='javascript:`,
+		`href="vbscript:`, `href='vbscript:`,
+		`src="vbscript:`, `src='vbscript:`,
+		`href="data:`, `href='data:`,
+	} {
+		if strings.Contains(l, bad) {
+			return true
+		}
+	}
+	return reEventHandler.MatchString(l)
 }
 
 // Source is one 4get web result. Content holds the query-focused excerpt
@@ -1164,6 +1295,32 @@ func publicIP(ip net.IP) bool {
 		case ip4[0] == 198 && ip4[1]&0xfe == 18: // 198.18.0.0/15 benchmarking
 			return false
 		case ip4[0] >= 240: // 240.0.0.0/4 reserved
+			return false
+		}
+	} else {
+		// IPv6 ranges that can still reach local networks or translate to an
+		// embedded IPv4 destination: IPv4-compatible (::/96), NAT64
+		// (64:ff9b::/96 and 64:ff9b:1::/48), Teredo (2001::/32),
+		// documentation (2001:db8::/32), 6to4 (2002::/16), and deprecated
+		// site-local (fec0::/10). :: and ::1 were already refused above.
+		ip6 := ip.To16()
+		if ip6 == nil {
+			return false
+		}
+		switch {
+		case bytes.HasPrefix(ip6, []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}):
+			return false
+		case bytes.HasPrefix(ip6, []byte{0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0}):
+			return false
+		case bytes.HasPrefix(ip6, []byte{0x00, 0x64, 0xff, 0x9b, 0x00, 0x01}):
+			return false
+		case bytes.HasPrefix(ip6, []byte{0x20, 0x01, 0x00, 0x00}):
+			return false
+		case bytes.HasPrefix(ip6, []byte{0x20, 0x01, 0x0d, 0xb8}):
+			return false
+		case bytes.HasPrefix(ip6, []byte{0x20, 0x02}):
+			return false
+		case ip6[0] == 0xfe && ip6[1]&0xc0 == 0xc0:
 			return false
 		}
 	}
